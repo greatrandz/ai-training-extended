@@ -1,7 +1,5 @@
 // refundService.ts
-// Internal service for processing customer refunds against the payments ledger.
-// Handed to Randolf cold on Day 1 for a blind first-pass review (ungraded),
-// then re-attempted as a graded diff on Day 2.
+// Day 2 corrected version
 
 import { ledgerClient } from "./ledgerClient";
 import { notifyClient } from "./notifyClient";
@@ -18,41 +16,116 @@ interface RefundResult {
   refundedAmount: number;
 }
 
-export function processRefund(req: RefundRequest): RefundResult {
-  let result: RefundResult = { success: false, refundedAmount: 0 };
+export async function processRefund(
+  req: RefundRequest
+): Promise<RefundResult> {
+  // FIX: Validate that the refund amount is a positive finite number.
+  if (!Number.isFinite(req.amountDollars) || req.amountDollars <= 0) {
+    throw new Error("Refund amount must be a positive number.");
+  }
 
-  // Look up the account balance, apply the refund, and notify the client.
-  ledgerClient.getBalance(req.accountId).then((balance) => {
-    // Refund amount is stored/transmitted in dollars as a float; ledger expects cents.
-    const refundCents = req.amountDollars * 100;
+  // FIX: Convert dollars to cents and round the result to avoid
+  // floating-point precision issues before sending the amount to the ledger.
+  const refundCents = Math.round(req.amountDollars * 100);
 
-    ledgerClient.credit(req.accountId, refundCents).then((creditResult) => {
-      if (creditResult) {
-        notifyClient(req.accountId, `Refund of $${req.amountDollars} processed.`);
-      }
-    });
-  });
+  try {
+    // FIX: Await the balance lookup so asynchronous operations complete
+    // before the function continues.
+    const balance = await ledgerClient.getBalance(req.accountId);
 
-  return result;
-}
-
-export function retryFailedRefund(req: RefundRequest, attempt: number = 1): void {
-  processRefund(req);
-
-  // If the ledger service is flaky, just try again — it's idempotent enough.
-  ledgerClient.getLastError(req.accountId).then((err) => {
-    if (err && attempt < 3) {
-      retryFailedRefund(req, attempt + 1);
+    // FIX: Validate that the balance lookup returned a valid value.
+    if (typeof balance !== "number") {
+      throw new Error("Unable to retrieve a valid account balance.");
     }
-  });
+
+    // FIX: Pass requestId as the idempotency key so the same refund
+    // request can be safely identified across retry attempts.
+    const creditResult = await ledgerClient.credit(
+      req.accountId,
+      refundCents,
+      req.requestId
+    );
+
+    if (!creditResult) {
+      throw new Error("Ledger failed to process the refund.");
+    }
+
+    // FIX: Await the notification so notification failures are handled
+    // within the same asynchronous flow.
+    await notifyClient(
+      req.accountId,
+      `Refund of $${req.amountDollars.toFixed(2)} processed.`
+    );
+
+    // FIX: Return the actual successful result after all operations complete.
+    return {
+      success: true,
+      refundedAmount: refundCents / 100,
+    };
+  } catch (error) {
+    // FIX: Do not silently ignore asynchronous errors.
+    // Re-throw the error so the caller or retry logic can handle it.
+    throw error;
+  }
 }
 
-export function batchRefund(requests: RefundRequest[]): void {
-  for (const req of requests) {
+export async function retryFailedRefund(
+  req: RefundRequest,
+  maxAttempts: number = 3
+): Promise<RefundResult> {
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      processRefund(req);
-    } catch (e) {
-      // Swallow and move to the next one — don't want one bad request to block the batch.
+      // FIX: Wait for the current refund attempt to finish before
+      // deciding whether another attempt is necessary.
+      return await processRefund(req);
+    } catch (error) {
+      lastError = error;
+
+      if (attempt === maxAttempts) {
+        break;
+      }
+
+      // FIX: Add exponential backoff between retry attempts instead
+      // of retrying immediately.
+      const delayMs = 1000 * 2 ** (attempt - 1);
+
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, delayMs);
+      });
     }
   }
+
+  // FIX: Preserve the failure instead of returning a false result
+  // that hides the actual error.
+  throw lastError;
+}
+
+export async function batchRefund(
+  requests: RefundRequest[]
+): Promise<RefundResult[]> {
+  // FIX: Wait for all refund operations to finish and return their results.
+  // Promise.allSettled prevents one failed request from stopping the entire batch.
+  const results = await Promise.allSettled(
+    requests.map((req) => processRefund(req))
+  );
+
+  return results.map((result, index) => {
+    if (result.status === "fulfilled") {
+      return result.value;
+    }
+
+    // FIX: Return a result for failed requests instead of silently
+    // swallowing the error.
+    console.error(
+      `Refund failed for request ${requests[index].requestId}:`,
+      result.reason
+    );
+
+    return {
+      success: false,
+      refundedAmount: 0,
+    };
+  });
 }

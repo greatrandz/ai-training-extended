@@ -1,0 +1,138 @@
+--- a/refundService.ts
++++ b/refundService.ts
+@@ -18,44 +18,101 @@ interface RefundResult {
+   refundedAmount: number;
+ }
+
+-export function processRefund(req: RefundRequest): RefundResult {
+-  let result: RefundResult = { success: false, refundedAmount: 0 };
++export async function processRefund(
++  req: RefundRequest
++): Promise<RefundResult> {
++  // FIX: Validate the refund amount before processing.
++  if (!Number.isFinite(req.amountDollars) || req.amountDollars <= 0) {
++    throw new Error("Refund amount must be a positive finite number.");
++  }
+ 
+-  // Look up the account balance, apply the refund, and notify the client.
+-  ledgerClient.getBalance(req.accountId).then((balance) => {
+-    // Refund amount is stored/transmitted in dollars as a float; ledger expects cents.
+-    const refundCents = req.amountDollars * 100;
++  // FIX: Convert dollars to integer cents to avoid sending an
++  // unnormalized floating-point amount to the ledger.
++  const refundCents = Math.round(req.amountDollars * 100);
+ 
+-    ledgerClient.credit(req.accountId, refundCents).then((creditResult) => {
+-      if (creditResult) {
+-        notifyClient(req.accountId, `Refund of $${req.amountDollars} processed.`);
+-      }
+-    });
+-  });
++  try {
++    // FIX: Await the balance lookup so the asynchronous operation
++    // completes before the function continues.
++    const balance = await ledgerClient.getBalance(req.accountId);
++
++    // FIX: Validate the returned balance value.
++    if (typeof balance !== "number") {
++      throw new Error("Unable to retrieve a valid account balance.");
++    }
++
++    // FIX: Await the credit operation so its result is known before
++    // returning a successful refund result.
++    const creditResult = await ledgerClient.credit(
++      req.accountId,
++      refundCents
++    );
++
++    if (!creditResult) {
++      throw new Error("Ledger failed to process the refund.");
++    }
++
++    // FIX: Await the notification so its failure is also handled.
++    await notifyClient(
++      req.accountId,
++      `Refund of $${req.amountDollars.toFixed(2)} processed.`
++    );
+ 
+-  return result;
++    // FIX: Return the actual result after all operations complete.
++    return {
++      success: true,
++      refundedAmount: refundCents / 100,
++    };
++  } catch (error) {
++    // FIX: Propagate the failure to the caller or retry logic.
++    throw error;
++  }
+ }
+ 
+-export function retryFailedRefund(req: RefundRequest, attempt: number = 1): void {
+-  processRefund(req);
++export async function retryFailedRefund(
++  req: RefundRequest,
++  maxAttempts: number = 3
++): Promise<RefundResult> {
++  let lastError: unknown;
+ 
+-  // If the ledger service is flaky, just try again — it's idempotent enough.
+-  ledgerClient.getLastError(req.accountId).then((err) => {
+-    if (err && attempt < 3) {
+-      retryFailedRefund(req, attempt + 1);
++  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
++    try {
++      // FIX: Wait for the current attempt to finish before retrying.
++      return await processRefund(req);
++    } catch (error) {
++      lastError = error;
++
++      if (attempt === maxAttempts) {
++        break;
++      }
++
++      // FIX: Add exponential backoff instead of immediate retries.
++      const delayMs = 1000 * 2 ** (attempt - 1);
++
++      await new Promise<void>((resolve) => {
++        setTimeout(resolve, delayMs);
++      });
+     }
+-  });
++  }
++
++  throw lastError;
+ }
+ 
+-export function batchRefund(requests: RefundRequest[]): void {
+-  for (const req of requests) {
+-    try {
+-      processRefund(req);
+-    } catch (e) {
+-      // Swallow and move to the next one — don't want one bad request to block the batch.
++export async function batchRefund(
++  requests: RefundRequest[]
++): Promise<RefundResult[]> {
++  // FIX: Wait for every refund operation to complete.
++  // Promise.allSettled allows other refunds to continue after a failure.
++  const results = await Promise.allSettled(
++    requests.map((req) => processRefund(req))
++  );
++
++  return results.map((result, index) => {
++    if (result.status === "fulfilled") {
++      return result.value;
+     }
+-  }
++
++    // FIX: Record the failure instead of silently swallowing it.
++    console.error(
++      `Refund failed for request ${requests[index].requestId}:`,
++      result.reason
++    );
++
++    return {
++      success: false,
++      refundedAmount: 0,
++    };
++  });
+ }
